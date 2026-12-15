@@ -180,13 +180,10 @@ PYEOF
 # 4. Drop hardcoded -Werror in gen4m/Kbuild.main (avoids unused variable error in gl_plat.c)
 sed -i 's/-Werror\b//g' "$VM/connectivity/wlan/core/gen4m/Kbuild.main"
 
-# 5. Add missing MTK_SIP_KERNEL_FM_CONTROL definition for fmradio_drv
-if ! grep -q "MTK_SIP_KERNEL_FM_CONTROL" "$DM/include/linux/soc/mediatek/mtk_sip_svc.h"; then
-  sed -i 's|^#endif /\* __MTK_SIP_SVC_H \*/|#define MTK_SIP_KERNEL_FM_CONTROL MTK_SIP_SMC_CMD(0x538)\n#endif /* __MTK_SIP_SVC_H */|' \
-    "$DM/include/linux/soc/mediatek/mtk_sip_svc.h"
-  grep -q "MTK_SIP_KERNEL_FM_CONTROL" "$DM/include/linux/soc/mediatek/mtk_sip_svc.h" || \
-    sed -i '$i #define MTK_SIP_KERNEL_FM_CONTROL MTK_SIP_SMC_CMD(0x538)' \
-    "$DM/include/linux/soc/mediatek/mtk_sip_svc.h"
+# 5. Add missing MTK_SIP_KERNEL_FM_CONTROL definition directly in fm_utils.c (avoids header shadowing by kernel-6.12/include)
+if ! grep -q "define MTK_SIP_KERNEL_FM_CONTROL" "$VM/connectivity/fmradio/core/fm_utils.c"; then
+  sed -i '1i #include <linux/arm-smccc.h>\n#ifndef MTK_SIP_KERNEL_FM_CONTROL\n#define MTK_SIP_KERNEL_FM_CONTROL ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP, 0x538)\n#endif' \
+    "$VM/connectivity/fmradio/core/fm_utils.c"
 fi
 
 DM_SYMVERS="$DM/Module.symvers"
