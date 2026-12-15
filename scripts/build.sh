@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORK="${WORK:?WORK must be set}"
+CLANG_DIR="${CLANG_DIR:?CLANG_DIR must be set}"
+DIST="${DIST:?DIST must be set}"
+DISABLE_RUST="${DISABLE_RUST:-true}"
+STRIP_MODULES="${STRIP_MODULES:-true}"
+
+export PATH="$CLANG_DIR/bin:$PATH"
+NPROC="$(nproc)"
+
+KERNEL_SRC="$WORK/kernel-6.12"
+OUT="$WORK/out"
+DM="$WORK/device_modules"
+VM="$WORK/vendor_modules"
+STAGE_KO="$WORK/stage_ko"
+
+mkdir -p "$OUT" "$DIST/dtb" "$DIST/logs" "$STAGE_KO"
+STATUS_FILE="$DIST/logs/status.tsv"
+: > "$STATUS_FILE"
+
+COMMON_MAKE_FLAGS=(
+  ARCH=arm64
+  LLVM=1
+  LLVM_IAS=1
+  CROSS_COMPILE=aarch64-linux-gnu-
+  CC=clang
+  LD=ld.lld
+  AR=llvm-ar
+  NM=llvm-nm
+  OBJCOPY=llvm-objcopy
+  OBJDUMP=llvm-objdump
+  STRIP=llvm-strip
+)
+
+record_status() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$STATUS_FILE"
+}
+
+echo "=== [1/8] Configure & Build Core GKI 6.12 Kernel ==="
+make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" gki_defconfig
+
+if [ "$DISABLE_RUST" = "true" ]; then
+  echo "Disabling CONFIG_RUST (keeping C ashmem implementation)..."
+  "$KERNEL_SRC/scripts/config" --file "$OUT/.config" \
+    -d CONFIG_RUST \
+    -d CONFIG_RUST_INLINE_HELPERS \
+    -d CONFIG_ASHMEM_RUST \
+    -e CONFIG_ASHMEM
+  make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" olddefconfig
+fi
+
+make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" -j"$NPROC" Image Image.gz modules 2>&1 | tee "$DIST/logs/01_core_kernel.log"
+KREL="$(cat "$OUT/include/config/kernel.release")"
+echo "Built kernel release: $KREL"
+cp -v "$OUT/arch/arm64/boot/Image.gz" "$DIST/Image.gz"
+cp -v "$OUT/arch/arm64/boot/Image" "$DIST/Image"
+record_status "core-kernel-6.12" "PASS" "$KREL"
+
+echo "=== Installing kernel-headers tarball ==="
+HDR_STAGE="$WORK/kernel-headers"
+mkdir -p "$HDR_STAGE"
+make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" INSTALL_HDR_PATH="$HDR_STAGE" headers_install >/dev/null
+tar -cJf "$DIST/kernel-headers.tar.xz" -C "$WORK" kernel-headers
+
+# Collect core in-tree .ko modules
+mkdir -p "$STAGE_KO/core"
+find "$OUT" -name '*.ko' -exec cp -f {} "$STAGE_KO/core/" \;
+echo "Core GKI .ko count: $(find "$STAGE_KO/core" -name '*.ko' | wc -l)"
+
+echo "=== [2/8] Build X6837 Device Modules (android_kernel_devices_modules-6.12) ==="
+mkdir -p "$STAGE_KO/device_modules"
+if make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" \
+    M="$DM" DM="$DM" KS="$KERNEL_SRC" \
+    -j"$NPROC" modules 2>&1 | tee "$DIST/logs/02_device_modules.log"; then
+  find "$DM" -name '*.ko' -exec cp -f {} "$STAGE_KO/device_modules/" \;
+  DM_COUNT="$(find "$STAGE_KO/device_modules" -name '*.ko' | wc -l)"
+  record_status "device_modules-6.12" "PASS" "${DM_COUNT} modules"
+else
+  record_status "device_modules-6.12" "FAIL" "see logs/02_device_modules.log"
+  exit 1
+fi
+
+build_vendor_mod() {
+  local name="$1"
+  local logfile="$2"
+  local moddir="$3"
+  shift 3
+  echo "=== Building vendor module: $name ($moddir) ==="
+  mkdir -p "$STAGE_KO/$name"
+  set +e
+  make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" \
+    M="$moddir" "$@" \
+    -j"$NPROC" modules 2>&1 | tee "$DIST/logs/$logfile"
+  local rc="${PIPESTATUS[0]}"
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    find "$moddir" -name '*.ko' -exec cp -f {} "$STAGE_KO/$name/" \;
+    local cnt
+    cnt="$(find "$STAGE_KO/$name" -name '*.ko' | wc -l)"
+    record_status "$name" "PASS" "${cnt} modules"
+  else
+    record_status "$name" "FAIL" "rc=$rc (see logs/$logfile)"
+  fi
+}
+
+DM_SYMVERS="$DM/Module.symvers"
+WMT_SYMVERS="$VM/connectivity/common/Module.symvers"
+WLAN_ADAPTOR_SYMVERS="$VM/connectivity/wlan/adaptor/Module.symvers"
+
+echo "=== [3/8] Build Vendor GPU: Mali r54p1 (mali_kbase_mt6789) ==="
+build_vendor_mod "gpu_mali_r54p1" "03_gpu_mali_r54p1.log" \
+  "$VM/gpu/gpu_mali/mali_avalon/mali-r54p1/drivers/gpu/arm/midgard" \
+  DEVICE_MODULES_PATH="$DM" \
+  KBUILD_EXTRA_SYMBOLS="$DM_SYMVERS"
+
+echo "=== [4/8] Build Vendor Connectivity: WMT Core (wmt_drv) ==="
+build_vendor_mod "conn_wmt_drv" "04_conn_wmt_drv.log" \
+  "$VM/connectivity/common" \
+  DEVICE_MODULES_PATH="$DM" \
+  KBUILD_EXTRA_SYMBOLS="$DM_SYMVERS"
+
+echo "=== [5/8] Build Vendor Connectivity: GPS (gps_drv_stp) ==="
+EXTRA_GPS="$DM_SYMVERS"
+[ -f "$WMT_SYMVERS" ] && EXTRA_GPS="$EXTRA_GPS $WMT_SYMVERS"
+build_vendor_mod "conn_gps_stp" "05_conn_gps_stp.log" \
+  "$VM/connectivity/gps/gps_stp" \
+  DEVICE_MODULES_PATH="$DM" \
+  KBUILD_EXTRA_SYMBOLS="$EXTRA_GPS"
+
+echo "=== [6/8] Build Vendor Connectivity: Wi-Fi Adaptor + Gen4m (MT6789) ==="
+EXTRA_WLAN="$DM_SYMVERS"
+[ -f "$WMT_SYMVERS" ] && EXTRA_WLAN="$EXTRA_WLAN $WMT_SYMVERS"
+build_vendor_mod "conn_wlan_adaptor" "06a_conn_wlan_adaptor.log" \
+  "$VM/connectivity/wlan/adaptor" \
+  TOP="$WORK" \
+  CONNAC_VER="1_0" \
+  MODULE_NAME="wmt_chrdev_wifi" \
+  KERNEL_OUT="$OUT" \
+  KBUILD_EXTRA_SYMBOLS="$EXTRA_WLAN"
+
+EXTRA_GEN4M="$EXTRA_WLAN"
+[ -f "$WLAN_ADAPTOR_SYMVERS" ] && EXTRA_GEN4M="$EXTRA_GEN4M $WLAN_ADAPTOR_SYMVERS"
+build_vendor_mod "conn_wlan_gen4m_6789" "06b_conn_wlan_gen4m_6789.log" \
+  "$VM/connectivity/wlan/core/gen4m" \
+  TOP="$WORK" \
+  DEVICE_MODULES_PATH="$DM" \
+  SEGMENT="SP" \
+  MODULE_NAME="wlan_drv_gen4m_6789" \
+  KERNEL_OUT="$OUT" \
+  KBUILD_EXTRA_SYMBOLS="$EXTRA_GEN4M"
+
+echo "=== [7/8] Build Vendor Connectivity: Bluetooth WMT (bt_drv_6789) & FM Radio ==="
+build_vendor_mod "conn_bt_wmt" "07a_conn_bt_wmt.log" \
+  "$VM/connectivity/bt/mt66xx/wmt" \
+  TOP="$WORK" \
+  DEVICE_MODULES_PATH="$DM" \
+  BT_PLATFORM="6789" \
+  TARGET_BUILD_VARIANT="user" \
+  KERNEL_OUT="$OUT" \
+  KBUILD_EXTRA_SYMBOLS="$EXTRA_WLAN"
+
+build_vendor_mod "conn_fmradio" "07b_conn_fmradio.log" \
+  "$VM/connectivity/fmradio" \
+  TOP="$WORK" \
+  KERNEL_OUT="$OUT" \
+  KBUILD_EXTRA_SYMBOLS="$EXTRA_WLAN"
+
+echo "=== [8/8] Compile X6837 DTB/DTBO & Package Modules + modules.load ==="
+DTS_DIR="$DM/arch/arm64/boot/dts/mediatek"
+if dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg \
+    -o "$DIST/dtb/mt6789.dtb" "$DTS_DIR/mt6789-x6837_h897.dts" 2>&1 | tee "$DIST/logs/08a_dtb.log"; then
+  record_status "dtb-mt6789" "PASS" "$(stat -c%s "$DIST/dtb/mt6789.dtb") bytes"
+else
+  record_status "dtb-mt6789" "FAIL" "see logs/08a_dtb.log"
+fi
+
+if dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg \
+    -o "$WORK/mt6789-x6837_h897-overlay.dtbo" "$DTS_DIR/mt6789-x6837_h897-overlay.dts" 2>&1 | tee "$DIST/logs/08b_dtbo.log"; then
+  record_status "dtbo-overlay" "PASS" "$(stat -c%s "$WORK/mt6789-x6837_h897-overlay.dtbo") bytes"
+else
+  record_status "dtbo-overlay" "FAIL" "see logs/08b_dtbo.log"
+fi
+
+python3 scripts/package_modules.py \
+  --krel "$KREL" \
+  --stage-ko "$STAGE_KO" \
+  --dist "$DIST" \
+  --kernel-image-gz "$DIST/Image.gz" \
+  --dtbo-blob "$WORK/mt6789-x6837_h897-overlay.dtbo" \
+  --status-file "$STATUS_FILE" \
+  $( [ "$STRIP_MODULES" = "true" ] && echo "--strip" )
+
+echo "=== Done! Check $DIST/BUILD_REPORT.md ==="

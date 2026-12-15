@@ -1,0 +1,86 @@
+name: Build X6837 Kernel 6.12
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Core kernel branch (vlxlxlv/android-kernel-common-6.12)'
+        required: false
+        default: 'android16-6.12'
+      modules_branch:
+        description: 'Modules branch (mt6789-transsion/*-6.12)'
+        required: false
+        default: 'lineage-23.2'
+      disable_rust:
+        description: 'Disable CONFIG_RUST (uses C ashmem implementation)'
+        type: boolean
+        default: true
+      strip_modules:
+        description: 'Strip debug symbols from .ko modules'
+        type: boolean
+        default: true
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc binutils-aarch64-linux-gnu bison build-essential cpio curl \
+            device-tree-compiler dwarves flex git kmod libelf-dev libssl-dev \
+            lz4 python3 rsync tar xz-utils zstd
+
+      - name: Download AOSP Clang (r536225)
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/clang"
+          "$RUNNER_TEMP/clang/bin/clang" --version
+
+      - name: Clone upstream 6.12 repositories
+        env:
+          KERNEL_BRANCH: ${{ inputs.kernel_branch || 'android16-6.12' }}
+          MODULES_BRANCH: ${{ inputs.modules_branch || 'lineage-23.2' }}
+        run: |
+          WORK="$RUNNER_TEMP/work"
+          mkdir -p "$WORK/vendor/mediatek"
+          git clone --depth=1 -b "$KERNEL_BRANCH" \
+            https://github.com/vlxlxlv/android-kernel-common-6.12.git "$WORK/kernel-6.12"
+          git clone --depth=1 -b "$MODULES_BRANCH" \
+            https://github.com/mt6789-transsion/android_kernel_devices_modules-6.12.git "$WORK/device_modules"
+          git clone --depth=1 -b "$MODULES_BRANCH" \
+            https://github.com/mt6789-transsion/android_vendor_mediatek_kernel_modules-6.12.git "$WORK/vendor_modules"
+          ln -s ../../vendor_modules "$WORK/vendor/mediatek/kernel_modules"
+
+      - name: Build Kernel 6.12, Modules, and DTB/DTBO
+        env:
+          WORK: ${{ runner.temp }}/work
+          CLANG_DIR: ${{ runner.temp }}/clang
+          DIST: ${{ runner.temp }}/dist
+          DISABLE_RUST: ${{ inputs.disable_rust }}
+          STRIP_MODULES: ${{ inputs.strip_modules }}
+        run: |
+          chmod +x scripts/build.sh scripts/package_modules.py
+          ./scripts/build.sh
+
+      - name: Publish build summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/dist/BUILD_REPORT.md" ]; then
+            cat "$RUNNER_TEMP/dist/BUILD_REPORT.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/dist/BUILD_REPORT.md"
+          fi
+
+      - name: Upload Kernel 6.12 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x6837-kernel-6.12-${{ github.run_number }}
+          path: ${{ runner.temp }}/dist
+          retention-days: 14
