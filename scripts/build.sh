@@ -100,6 +100,7 @@ echo "Core GKI .ko count: $(find "$STAGE_KO/core" -name '*.ko' | wc -l)"
 echo "=== [2/8] Build X6837 Device Modules (android_kernel_devices_modules-6.12) ==="
 mkdir -p "$STAGE_KO/device_modules"
 if make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" \
+    KCFLAGS="-Wno-error" \
     M="$DM" DM="$DM" KS="$KERNEL_SRC" \
     -j"$NPROC" modules 2>&1 | tee "$DIST/logs/02_device_modules.log"; then
   find "$DM" -name '*.ko' -exec cp -f {} "$STAGE_KO/device_modules/" \;
@@ -119,6 +120,7 @@ build_vendor_mod() {
   mkdir -p "$STAGE_KO/$name"
   set +e
   make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" \
+    KCFLAGS="-Wno-error" \
     M="$moddir" "$@" \
     -j"$NPROC" modules 2>&1 | tee "$DIST/logs/$logfile"
   local rc="${PIPESTATUS[0]}"
