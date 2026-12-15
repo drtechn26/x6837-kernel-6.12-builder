@@ -62,8 +62,14 @@ if [ "$DISABLE_RUST" = "true" ]; then
     -d CONFIG_RUST_INLINE_HELPERS \
     -d CONFIG_ASHMEM_RUST \
     -e CONFIG_ASHMEM
-  make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" olddefconfig
 fi
+
+echo "Enabling GKI wireless subsystem modules (from mgk_64_k612_defconfig for wlan_drv_gen4m_6789)..."
+"$KERNEL_SRC/scripts/config" --file "$OUT/.config" \
+  -m CONFIG_CFG80211 \
+  -e CONFIG_NL80211_TESTMODE \
+  -m CONFIG_MAC80211
+make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" olddefconfig
 
 make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" -j"$NPROC" Image Image.gz modules 2>&1 | tee "$DIST/logs/01_core_kernel.log"
 KREL="$(cat "$OUT/include/config/kernel.release")"
@@ -174,6 +180,15 @@ PYEOF
 # 4. Drop hardcoded -Werror in gen4m/Kbuild.main (avoids unused variable error in gl_plat.c)
 sed -i 's/-Werror\b//g' "$VM/connectivity/wlan/core/gen4m/Kbuild.main"
 
+# 5. Add missing MTK_SIP_KERNEL_FM_CONTROL definition for fmradio_drv
+if ! grep -q "MTK_SIP_KERNEL_FM_CONTROL" "$DM/include/linux/soc/mediatek/mtk_sip_svc.h"; then
+  sed -i 's|^#endif /\* __MTK_SIP_SVC_H \*/|#define MTK_SIP_KERNEL_FM_CONTROL MTK_SIP_SMC_CMD(0x538)\n#endif /* __MTK_SIP_SVC_H */|' \
+    "$DM/include/linux/soc/mediatek/mtk_sip_svc.h"
+  grep -q "MTK_SIP_KERNEL_FM_CONTROL" "$DM/include/linux/soc/mediatek/mtk_sip_svc.h" || \
+    sed -i '$i #define MTK_SIP_KERNEL_FM_CONTROL MTK_SIP_SMC_CMD(0x538)' \
+    "$DM/include/linux/soc/mediatek/mtk_sip_svc.h"
+fi
+
 DM_SYMVERS="$DM/Module.symvers"
 WMT_SYMVERS="$VM/connectivity/common/Module.symvers"
 WLAN_ADAPTOR_SYMVERS="$VM/connectivity/wlan/adaptor/Module.symvers"
@@ -239,7 +254,7 @@ build_vendor_mod "conn_bt_wmt" "07a_conn_bt_wmt.log" \
 
 build_vendor_mod "conn_fmradio" "07b_conn_fmradio.log" \
   "$VM/connectivity/fmradio" \
-  "$MTK_INC_FLAGS" \
+  "-I$DM/include $MTK_INC_FLAGS" \
   TOP="$WORK" \
   KERNEL_OUT="$OUT" \
   KBUILD_EXTRA_SYMBOLS="$EXTRA_WLAN"

@@ -78,6 +78,7 @@ RAMDISK_SEED_PREFIXES = (
     "mcDrvModule",
     "clkbuf",
     "fhctl",
+    "cfg80211",
 )
 
 RECOVERY_EXTRA_PREFIXES = (
@@ -349,6 +350,8 @@ def main() -> None:
         "wmt_chrdev_wifi.ko",
         "wlan_drv_gen4m_6789.ko",
         "bt_drv_6789.ko",
+        "cfg80211.ko",
+        "fmradio_drv_mt6631_6635.ko",
     ]
     for km in key_mods:
         present = km in ko_map
