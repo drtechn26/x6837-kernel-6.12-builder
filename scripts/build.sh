@@ -3,11 +3,25 @@ set -euo pipefail
 
 WORK="${WORK:?WORK must be set}"
 CLANG_DIR="${CLANG_DIR:?CLANG_DIR must be set}"
+PAHOLE_DIR="${PAHOLE_DIR:-}"
 DIST="${DIST:?DIST must be set}"
 DISABLE_RUST="${DISABLE_RUST:-true}"
 STRIP_MODULES="${STRIP_MODULES:-true}"
 
-export PATH="$CLANG_DIR/bin:$PATH"
+if [ -n "$PAHOLE_DIR" ] && [ -d "$PAHOLE_DIR/bin" ]; then
+  export PATH="$PAHOLE_DIR/bin:$CLANG_DIR/bin:$PATH"
+  export LD_LIBRARY_PATH="$PAHOLE_DIR/lib:${LD_LIBRARY_PATH:-}"
+else
+  export PATH="$CLANG_DIR/bin:$PATH"
+fi
+
+if command -v ccache >/dev/null 2>&1; then
+  export CCACHE_MAXSIZE="4G"
+  ccache -z || true
+  CC_BIN="ccache clang"
+else
+  CC_BIN="clang"
+fi
 NPROC="$(nproc)"
 
 KERNEL_SRC="$WORK/kernel-6.12"
@@ -25,7 +39,7 @@ COMMON_MAKE_FLAGS=(
   LLVM=1
   LLVM_IAS=1
   CROSS_COMPILE=aarch64-linux-gnu-
-  CC=clang
+  CC="$CC_BIN"
   LD=ld.lld
   AR=llvm-ar
   NM=llvm-nm
@@ -58,11 +72,25 @@ cp -v "$OUT/arch/arm64/boot/Image.gz" "$DIST/Image.gz"
 cp -v "$OUT/arch/arm64/boot/Image" "$DIST/Image"
 record_status "core-kernel-6.12" "PASS" "$KREL"
 
-echo "=== Installing kernel-headers tarball ==="
-HDR_STAGE="$WORK/kernel-headers"
-mkdir -p "$HDR_STAGE"
-make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" INSTALL_HDR_PATH="$HDR_STAGE" headers_install >/dev/null
-tar -cJf "$DIST/kernel-headers.tar.xz" -C "$WORK" kernel-headers
+echo "=== Installing kernel-headers (LineageOS prebuilt layout) ==="
+HDR_STAGE="$DIST/kernel-headers"
+mkdir -p "$HDR_STAGE/usr"
+make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" INSTALL_HDR_PATH="$HDR_STAGE/usr" headers_install >/dev/null
+K_VER="$(awk -F'= ' '/^VERSION =/{print $2; exit}' "$KERNEL_SRC/Makefile")"
+K_PATCH="$(awk -F'= ' '/^PATCHLEVEL =/{print $2; exit}' "$KERNEL_SRC/Makefile")"
+K_SUB="$(awk -F'= ' '/^SUBLEVEL =/{print $2; exit}' "$KERNEL_SRC/Makefile")"
+cat > "$HDR_STAGE/Makefile" <<EOF
+VERSION = ${K_VER:-6}
+PATCHLEVEL = ${K_PATCH:-12}
+SUBLEVEL = ${K_SUB:-0}
+
+headers_install:
+	@mkdir -p \$(O)/usr
+	@rsync -mrq \$(shell pwd)/* \$(O)/
+
+all:
+	@true
+EOF
 
 # Collect core in-tree .ko modules
 mkdir -p "$STAGE_KO/core"

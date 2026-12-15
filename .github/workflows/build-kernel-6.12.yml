@@ -19,6 +19,13 @@ on:
         description: 'Strip debug symbols from .ko modules'
         type: boolean
         default: true
+      publish_prebuilt_branch:
+        description: 'Push ready-to-use prebuilt tree to prebuilt-lineage-23.2 branch'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   build-kernel:
@@ -32,27 +39,59 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            bc binutils-aarch64-linux-gnu bison build-essential cpio curl \
-            device-tree-compiler dwarves flex git kmod libdw-dev libelf-dev \
-            libssl-dev lz4 pkg-config python3 rsync tar xz-utils zlib1g-dev zstd
+            bc binutils-aarch64-linux-gnu bison build-essential ccache cmake cpio \
+            curl device-tree-compiler flex git kmod libbpf-dev libdw-dev libelf-dev \
+            libssl-dev lz4 ninja-build pkg-config python3 rsync tar xz-utils zlib1g-dev zstd
 
-      - name: Cache AOSP Clang (r536225)
-        id: cache-clang
-        uses: actions/cache@v4
+      - name: Restore AOSP Clang (r536225) & pahole v1.29 cache
+        id: cache-tools
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/clang
-          key: aosp-clang-r536225-linux-x86
+          path: |
+            ${{ runner.temp }}/clang
+            ${{ runner.temp }}/pahole
+          key: aosp-clang-r536225-pahole-v1.29-linux-x86
 
       - name: Download AOSP Clang (r536225)
-        if: steps.cache-clang.outputs.cache-hit != 'true'
+        if: steps.cache-tools.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/clang"
           curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz" \
             | tar -xz -C "$RUNNER_TEMP/clang"
 
-      - name: Verify Clang
+      - name: Build pahole v1.29 (fixes 4096 per-CPU BTF limit)
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth=1 --recurse-submodules -b v1.29 https://github.com/acmel/dwarves.git "$RUNNER_TEMP/dwarves-src"
+          cmake -S "$RUNNER_TEMP/dwarves-src" -B "$RUNNER_TEMP/dwarves-build" -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/pahole" \
+            -D__LIB=lib
+          cmake --build "$RUNNER_TEMP/dwarves-build" -j"$(nproc)"
+          cmake --install "$RUNNER_TEMP/dwarves-build"
+          rm -rf "$RUNNER_TEMP/dwarves-src" "$RUNNER_TEMP/dwarves-build"
+
+      - name: Save Clang & pahole cache
+        if: always() && steps.cache-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/clang
+            ${{ runner.temp }}/pahole
+          key: aosp-clang-r536225-pahole-v1.29-linux-x86
+
+      - name: Restore ccache
+        id: cache-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: x6837-k612-ccache-${{ github.run_id }}
+          restore-keys: |
+            x6837-k612-ccache-
+
+      - name: Verify Toolchain
         run: |
           "$RUNNER_TEMP/clang/bin/clang" --version
+          LD_LIBRARY_PATH="$RUNNER_TEMP/pahole/lib" "$RUNNER_TEMP/pahole/bin/pahole" --version
 
       - name: Clone upstream 6.12 repositories
         env:
@@ -73,12 +112,66 @@ jobs:
         env:
           WORK: ${{ runner.temp }}/work
           CLANG_DIR: ${{ runner.temp }}/clang
+          PAHOLE_DIR: ${{ runner.temp }}/pahole
+          CCACHE_DIR: ${{ runner.temp }}/ccache
           DIST: ${{ runner.temp }}/dist
           DISABLE_RUST: ${{ inputs.disable_rust }}
           STRIP_MODULES: ${{ inputs.strip_modules }}
         run: |
           chmod +x scripts/build.sh scripts/package_modules.py
           ./scripts/build.sh
+
+      - name: Verify Mali Userspace DDK Version (vlxlxlv & mmetem55 vendor blobs)
+        if: always()
+        run: |
+          REPORT="$RUNNER_TEMP/dist/BUILD_REPORT.md"
+          if [ -f "$REPORT" ]; then
+            {
+              echo ""
+              echo "## Mali GPU Kernel vs Userspace Verification"
+              echo ""
+              echo "- Kernel Mali driver (\`mali_kbase_mt6789.ko\`): \`r54p1-12eac0\` (JM Valhall/Avalon)"
+              for pair in \
+                "vlxlxlv/android_vendor_infinix_X6837|lineage-24.0" \
+                "mmetem55/android_vendor_infinix_X6837|lineage-23.2"; do
+                repo="${pair%|*}"
+                br="${pair#*|}"
+                tmpf="$RUNNER_TEMP/libGLES_mali_check.so"
+                if curl -fsSL "https://raw.githubusercontent.com/${repo}/${br}/proprietary/vendor/lib64/egl/mt6789/libGLES_mali.so" -o "$tmpf" 2>/dev/null; then
+                  ver="$(strings "$tmpf" | grep -oE 'r[0-9]{2}p[0-9]-[0-9a-z]+' | sort -u | head -n 5 | tr '\n' ' ')"
+                  echo "- \`${repo}@${br}\` \`libGLES_mali.so\`: \`${ver:-unknown}\`"
+                  rm -f "$tmpf"
+                else
+                  echo "- \`${repo}@${br}\`: download skipped/failed"
+                fi
+              done
+            } >> "$REPORT"
+          fi
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: x6837-k612-ccache-${{ github.run_id }}
+
+      - name: Publish prebuilt-lineage-23.2 branch (for repo sync as device/infinix/X6837-kernel)
+        if: success() && (inputs.publish_prebuilt_branch != false)
+        run: |
+          DIST="$RUNNER_TEMP/dist"
+          PUB="$RUNNER_TEMP/prebuilt_repo"
+          rm -rf "$PUB"
+          mkdir -p "$PUB"
+          cp -a "$DIST/Image.gz" "$DIST/dtb" "$DIST/dtbo.img" "$DIST/ramdisk" "$DIST/vendor_dlkm" "$DIST/kernel-headers" "$DIST/BUILD_REPORT.md" "$PUB/"
+          cd "$PUB"
+          git init -b prebuilt-lineage-23.2
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          KREL="$(grep -m1 'Kernel Release' BUILD_REPORT.md | sed 's/.*`\(.*\)`.*/\1/')"
+          git commit -m "X6837-kernel: Update prebuilt Linux 6.12 GKI (${KREL}) [run #${GITHUB_RUN_NUMBER}]"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin prebuilt-lineage-23.2
 
       - name: Publish build summary
         if: always()
