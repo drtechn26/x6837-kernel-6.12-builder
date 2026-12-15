@@ -281,6 +281,15 @@ def main() -> None:
     # Inspect vermagic & kernel version
     linux_ver = extract_linux_version(Path(args.kernel_image_gz))
     sample_vermagic = "none"
+    mali_mod_ver = "unknown"
+    if "mali_kbase_mt6789.ko" in ko_map:
+        try:
+            mali_mod_ver = subprocess.check_output(
+                ["modinfo", "-F", "version", str(ko_map["mali_kbase_mt6789.ko"])],
+                stderr=subprocess.DEVNULL,
+            ).decode().strip() or "unknown"
+        except Exception:
+            pass
     for candidate in ("mali_kbase_mt6789.ko", "clk-mt6789.ko"):
         if candidate in ko_map:
             sample_vermagic = get_vermagic(ko_map[candidate])
@@ -302,6 +311,7 @@ def main() -> None:
         f"- **Kernel Release**: `{args.krel}`",
         f"- **Linux Version**: `{linux_ver}`",
         f"- **Module Vermagic**: `{sample_vermagic}`",
+        f"- **Mali Kbase Version (`modinfo`)**: `{mali_mod_ver}`",
         f"- **DTB (`dtb/mt6789.dtb`)**: `{(dist / 'dtb' / 'mt6789.dtb').stat().st_size if (dist / 'dtb' / 'mt6789.dtb').exists() else 0} bytes`",
         f"- **DTBO (`dtbo.img`)**: `{dtbo_note}`",
         f"- **Total `.ko` Modules**: `{len(ko_map)}` (ramdisk: `{len(ramdisk_order)}`, recovery: `{len(recovery_order)}`, vendor_dlkm: `{len(vdlkm_order)}`)",

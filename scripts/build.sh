@@ -115,12 +115,13 @@ build_vendor_mod() {
   local name="$1"
   local logfile="$2"
   local moddir="$3"
-  shift 3
+  local extra_kcflags="$4"
+  shift 4
   echo "=== Building vendor module: $name ($moddir) ==="
   mkdir -p "$STAGE_KO/$name"
   set +e
   make -C "$KERNEL_SRC" O="$OUT" "${COMMON_MAKE_FLAGS[@]}" \
-    KCFLAGS="-Wno-error" \
+    KCFLAGS="-Wno-error ${extra_kcflags}" \
     M="$moddir" "$@" \
     -j"$NPROC" modules 2>&1 | tee "$DIST/logs/$logfile"
   local rc="${PIPESTATUS[0]}"
@@ -135,19 +136,60 @@ build_vendor_mod() {
   fi
 }
 
+echo "=== Applying Linux 6.12 compatibility patches for vendor connectivity modules ==="
+# 1. Fix missing void return type in dvfsrc-exp.h (breaks C99+ / Clang 19 in gen4m gl_plat.c)
+sed -i 's/^static inline mtk_dvfsrc_thernal_notify(/static inline void mtk_dvfsrc_thernal_notify(/' \
+  "$DM/drivers/misc/mediatek/include/mt-plat/dvfsrc-exp.h"
+
+# 2. Linux 6.4+ removed THIS_MODULE arg from class_create()
+sed -i 's/class_create(THIS_MODULE, "wmtWifi")/class_create("wmtWifi")/' \
+  "$VM/connectivity/wlan/adaptor/wmt_cdev_wifi.c"
+sed -i 's/class_create(THIS_MODULE, FM_NAME)/class_create(FM_NAME)/' \
+  "$VM/connectivity/fmradio/core/fm_module.c"
+
+# 3. Linux 6.11+ platform_driver.remove returns void
+python3 - "$VM/connectivity/fmradio/core/fm_module.c" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text()
+old = """static signed int mt_fm_remove(struct platform_device *pdev)
+{
+\tWCN_DBG(FM_NTC | MAIN, "%s\\n", __func__);
+
+\tfm_mod_destroy(g_fm);
+\tg_fm = NULL;
+\treturn 0;
+}"""
+new = """static void mt_fm_remove(struct platform_device *pdev)
+{
+\tWCN_DBG(FM_NTC | MAIN, "%s\\n", __func__);
+
+\tfm_mod_destroy(g_fm);
+\tg_fm = NULL;
+}"""
+assert old in txt, "mt_fm_remove pattern not found"
+p.write_text(txt.replace(old, new, 1))
+PYEOF
+
+# 4. Drop hardcoded -Werror in gen4m/Kbuild.main (avoids unused variable error in gl_plat.c)
+sed -i 's/-Werror\b//g' "$VM/connectivity/wlan/core/gen4m/Kbuild.main"
+
 DM_SYMVERS="$DM/Module.symvers"
 WMT_SYMVERS="$VM/connectivity/common/Module.symvers"
 WLAN_ADAPTOR_SYMVERS="$VM/connectivity/wlan/adaptor/Module.symvers"
+MTK_INC_FLAGS="-I$DM/drivers/misc/mediatek/include -I$DM/drivers/misc/mediatek/include/mt-plat"
 
 echo "=== [3/8] Build Vendor GPU: Mali r54p1 (mali_kbase_mt6789) ==="
 build_vendor_mod "gpu_mali_r54p1" "03_gpu_mali_r54p1.log" \
   "$VM/gpu/gpu_mali/mali_avalon/mali-r54p1/drivers/gpu/arm/midgard" \
+  "" \
   DEVICE_MODULES_PATH="$DM" \
   KBUILD_EXTRA_SYMBOLS="$DM_SYMVERS"
 
 echo "=== [4/8] Build Vendor Connectivity: WMT Core (wmt_drv) ==="
 build_vendor_mod "conn_wmt_drv" "04_conn_wmt_drv.log" \
   "$VM/connectivity/common" \
+  "" \
   DEVICE_MODULES_PATH="$DM" \
   KBUILD_EXTRA_SYMBOLS="$DM_SYMVERS"
 
@@ -156,6 +198,7 @@ EXTRA_GPS="$DM_SYMVERS"
 [ -f "$WMT_SYMVERS" ] && EXTRA_GPS="$EXTRA_GPS $WMT_SYMVERS"
 build_vendor_mod "conn_gps_stp" "05_conn_gps_stp.log" \
   "$VM/connectivity/gps/gps_stp" \
+  "" \
   DEVICE_MODULES_PATH="$DM" \
   KBUILD_EXTRA_SYMBOLS="$EXTRA_GPS"
 
@@ -164,6 +207,7 @@ EXTRA_WLAN="$DM_SYMVERS"
 [ -f "$WMT_SYMVERS" ] && EXTRA_WLAN="$EXTRA_WLAN $WMT_SYMVERS"
 build_vendor_mod "conn_wlan_adaptor" "06a_conn_wlan_adaptor.log" \
   "$VM/connectivity/wlan/adaptor" \
+  "$MTK_INC_FLAGS" \
   TOP="$WORK" \
   CONNAC_VER="1_0" \
   MODULE_NAME="wmt_chrdev_wifi" \
@@ -174,6 +218,7 @@ EXTRA_GEN4M="$EXTRA_WLAN"
 [ -f "$WLAN_ADAPTOR_SYMVERS" ] && EXTRA_GEN4M="$EXTRA_GEN4M $WLAN_ADAPTOR_SYMVERS"
 build_vendor_mod "conn_wlan_gen4m_6789" "06b_conn_wlan_gen4m_6789.log" \
   "$VM/connectivity/wlan/core/gen4m" \
+  "$MTK_INC_FLAGS" \
   TOP="$WORK" \
   DEVICE_MODULES_PATH="$DM" \
   SEGMENT="SP" \
@@ -184,6 +229,7 @@ build_vendor_mod "conn_wlan_gen4m_6789" "06b_conn_wlan_gen4m_6789.log" \
 echo "=== [7/8] Build Vendor Connectivity: Bluetooth WMT (bt_drv_6789) & FM Radio ==="
 build_vendor_mod "conn_bt_wmt" "07a_conn_bt_wmt.log" \
   "$VM/connectivity/bt/mt66xx/wmt" \
+  "$MTK_INC_FLAGS" \
   TOP="$WORK" \
   DEVICE_MODULES_PATH="$DM" \
   BT_PLATFORM="6789" \
@@ -193,6 +239,7 @@ build_vendor_mod "conn_bt_wmt" "07a_conn_bt_wmt.log" \
 
 build_vendor_mod "conn_fmradio" "07b_conn_fmradio.log" \
   "$VM/connectivity/fmradio" \
+  "$MTK_INC_FLAGS" \
   TOP="$WORK" \
   KERNEL_OUT="$OUT" \
   KBUILD_EXTRA_SYMBOLS="$EXTRA_WLAN"
