@@ -33,15 +33,25 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             bc binutils-aarch64-linux-gnu bison build-essential cpio curl \
-            device-tree-compiler dwarves flex git kmod libelf-dev libssl-dev \
-            lz4 python3 rsync tar xz-utils zstd
+            device-tree-compiler dwarves flex git kmod libdw-dev libelf-dev \
+            libssl-dev lz4 pkg-config python3 rsync tar xz-utils zlib1g-dev zstd
+
+      - name: Cache AOSP Clang (r536225)
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/clang
+          key: aosp-clang-r536225-linux-x86
 
       - name: Download AOSP Clang (r536225)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/clang"
           curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz" \
             | tar -xz -C "$RUNNER_TEMP/clang"
-          "$RUNNER_TEMP/clang/bin/clang" --version
+
+      - name: Verify Clang
+        run: "$RUNNER_TEMP/clang/bin/clang" --version
 
       - name: Clone upstream 6.12 repositories
         env:
